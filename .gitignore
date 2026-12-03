@@ -1,0 +1,27 @@
+# 二进制与本地构建产物
+talebook-go
+talebook-go.exe
+*.exe
+*.dll
+*.msi
+dist/
+
+# 书库数据、持久状态与密钥（绝不入库）
+books/*
+!books/.gitkeep
+talebook-state.json
+talebook-go.env
+*.db
+
+# 日志与临时文件
+*.log
+.next/
+out/
+node_modules/
+.DS_Store
+*.swp
+
+# 编辑器与工作区
+.workbuddy/
+.idea/
+.vscode/

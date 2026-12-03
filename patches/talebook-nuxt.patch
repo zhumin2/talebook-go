@@ -1,0 +1,49 @@
+diff --git a/.gitignore b/.gitignore
+index d8f1195..53a3129 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -52,6 +52,8 @@ coverage.xml
+ *.log
+ webserver/settings_manual.py
+ webserver/settings_auto.py
++webserver/manual.py
++.local/
+ 
+ # Flask stuff:
+ instance/
+@@ -80,6 +82,7 @@ celerybeat-schedule
+ 
+ # virtualenv
+ venv/
++.venv/
+ ENV/
+ 
+ # Spyder project settings
+diff --git a/app/pages/install.vue b/app/pages/install.vue
+index a1bba1a..b426346 100644
+--- a/app/pages/install.vue
++++ b/app/pages/install.vue
+@@ -211,6 +211,8 @@ const router = useRouter();
+ const store = useMainStore();
+ const { $backend, $alert } = useNuxtApp();
+ const { locale, locales, setLocale, t } = useI18n();
++// script setup 中 $t 并非自动注入，统一指向 useI18n 的 t，避免安装流程里抛 ReferenceError。
++const $t = t;
+ 
+ // 多语言相关
+ const allLocales = computed(() => {
+diff --git a/app/plugins/talebook.js b/app/plugins/talebook.js
+index 329967c..8a85f6f 100644
+--- a/app/plugins/talebook.js
++++ b/app/plugins/talebook.js
+@@ -187,6 +187,10 @@ export default defineNuxtPlugin((nuxtApp) => {
+     }
+     var args = {
+       mode: 'cors', redirect: 'follow', credentials: 'include',
++      // Go 后端默认返回单对象 JSON（供 Moke / 安卓 / 社区客户端使用），
++      // 这里显式声明流式 NDJSON，让书库页在切换后端时行为不变。
++      // Accept 属于 CORS 安全头，不会额外触发预检。
++      headers: { Accept: 'application/x-ndjson' },
+     };
+ 
+     const config = useRuntimeConfig();

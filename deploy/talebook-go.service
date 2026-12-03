@@ -1,0 +1,21 @@
+[Unit]
+Description=Talebook-Go (EPUB/TXT book server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=talebook
+Group=talebook
+WorkingDirectory=/opt/talebook
+EnvironmentFile=/opt/talebook/talebook-go.env
+ExecStart=/opt/talebook/talebook-go -addr=${LISTEN_ADDR}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/talebook
+
+[Install]
+WantedBy=multi-user.target
