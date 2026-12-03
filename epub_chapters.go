@@ -95,6 +95,46 @@ func pickHeading(src string, fallback string) string {
 	return fallback
 }
 
+// stripLeadingHeading 去掉正文开头重复出现的章节标题。
+// 很多 EPUB 把 <h1>标题</h1> 放在 body 里，pickHeading 已把它作为章节标题，
+// 阅读页再显示一次就会出现「标题 / 标题 / 标题」三连。只删与标题完全相同的
+// 开头行（最多 3 行），不做模糊匹配，避免误删正文。
+func stripLeadingHeading(text, title string) string {
+	t := strings.TrimSpace(title)
+	if t == "" || text == "" {
+		return text
+	}
+	flat := strings.Join(strings.Fields(t), "")
+	lines := strings.Split(text, "\n")
+	i := 0
+	for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+		i++
+	}
+	removed := 0
+	for i < len(lines) && removed < 3 {
+		line := strings.TrimSpace(lines[i])
+		if line == t || strings.Join(strings.Fields(line), "") == flat {
+			i++
+			removed++
+			continue
+		}
+		// 标题被拆成两行（如「第一章」+「章节名」）：合并后若与标题一致，一起删掉
+		if removed == 0 && i+1 < len(lines) {
+			joined := line + strings.TrimSpace(lines[i+1])
+			if joined == t || strings.Join(strings.Fields(joined), "") == flat {
+				i += 2
+				removed++
+				continue
+			}
+		}
+		break
+	}
+	if removed == 0 {
+		return text
+	}
+	return strings.TrimSpace(strings.Join(lines[i:], "\n"))
+}
+
 func buildEPUBChapters(filePath string) ([]EpubChapter, error) {
 	r, err := zip.OpenReader(filePath)
 	if err != nil {
@@ -175,14 +215,18 @@ func buildEPUBChapters(filePath string) ([]EpubChapter, error) {
 		if err != nil {
 			continue
 		}
-		raw := make([]byte, f.UncompressedSize64)
-		n, _ := frc.Read(raw)
+		// 必须 io.ReadAll：zip 条目的一次 Read 只返回第一段（约 32KB），
+		// 更长的 XHTML 会被截断，正文后半截丢失（与封面读取是同一个坑）。
+		raw, err := io.ReadAll(frc)
 		frc.Close()
-		text := htmlToText(string(raw[:n]))
+		if err != nil {
+			continue
+		}
+		title := pickHeading(string(raw), "第 "+itoa(i+1)+" 节")
+		text := stripLeadingHeading(htmlToText(string(raw)), title)
 		if text == "" {
 			continue
 		}
-		title := pickHeading(string(raw[:n]), "第 "+itoa(i+1)+" 节")
 		out = append(out, EpubChapter{
 			Index: len(out), Title: title, Text: text, Href: name,
 		})

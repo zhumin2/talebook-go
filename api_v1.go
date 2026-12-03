@@ -7,12 +7,49 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 var stateStore *StateStore
 var authCfg AuthConfig
+
+// 章节数缓存：/v1/books 列表会为每本书解析整个 EPUB 数章节，
+// 书多时每次列表都全量解析一遍。按「路径 + 修改时间 + 大小」缓存，
+// 文件被替换后自动失效（书库本身仍是启动时扫描，新增书需重启）。
+type chapterCountEntry struct {
+	modTimeNS int64
+	size      int64
+	count     int
+}
+
+var (
+	chapterCountMu    sync.Mutex
+	chapterCountCache = map[string]chapterCountEntry{}
+)
+
+func epubChapterCount(b *Book) int {
+	st, err := os.Stat(b.Path)
+	if err != nil {
+		return 0
+	}
+	key := b.Path
+	chapterCountMu.Lock()
+	e, ok := chapterCountCache[key]
+	chapterCountMu.Unlock()
+	if ok && e.modTimeNS == st.ModTime().UnixNano() && e.size == st.Size() {
+		return e.count
+	}
+	n := 0
+	if cs, err := buildEPUBChapters(b.Path); err == nil {
+		n = len(cs)
+	}
+	chapterCountMu.Lock()
+	chapterCountCache[key] = chapterCountEntry{st.ModTime().UnixNano(), st.Size(), n}
+	chapterCountMu.Unlock()
+	return n
+}
 
 type v1Book struct {
 	ID           int      `json:"id"`
@@ -36,9 +73,7 @@ func toV1Book(b *Book) v1Book {
 		chapters = len(b.Txt.Content)
 	}
 	if b.Format == "epub" {
-		if cs, err := buildEPUBChapters(b.Path); err == nil {
-			chapters = len(cs)
-		}
+		chapters = epubChapterCount(b)
 	}
 	return v1Book{
 		ID: b.ID, StableID: stableID(b), Title: b.Title,
