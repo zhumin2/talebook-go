@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -209,7 +210,8 @@ func handleV1Content(w http.ResponseWriter, r *http.Request) {
 		apiOK(w, map[string]interface{}{
 			"book_id": sid, "format": "epub", "chapter": chapter,
 			"title": cs[chapter].Title, "text": cs[chapter].Text,
-			"prev": chapter - 1, "next": chapter + 1, "total": len(cs),
+			"blocks": cs[chapter].Blocks,
+			"prev":   chapter - 1, "next": chapter + 1, "total": len(cs),
 		})
 		return
 	}
@@ -218,10 +220,12 @@ func handleV1Content(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := b.Txt.Content[chapter]
+	text := txtPlain(b.Txt, c.Start, c.End)
 	apiOK(w, map[string]interface{}{
 		"book_id": sid, "format": "txt", "chapter": chapter,
-		"title": c.Title, "text": txtPlain(b.Txt, c.Start, c.End),
-		"prev": chapter - 1, "next": chapter + 1, "total": len(b.Txt.Content),
+		"title": c.Title, "text": text,
+		"blocks": []EpubBlock{{Type: "text", Text: text}},
+		"prev":   chapter - 1, "next": chapter + 1, "total": len(b.Txt.Content),
 	})
 }
 
@@ -255,6 +259,41 @@ func handleV1Me(w http.ResponseWriter, r *http.Request) {
 		"progress": stateStore.AllProgress(u.UserID),
 		"shelf":    stateStore.Shelf(u.UserID),
 	})
+}
+
+// validAssetPath 只放行 EPUB 内的图片路径：拒绝上跳、绝对路径和非图片扩展名。
+func validAssetPath(p string) bool {
+	if p == "" || strings.Contains(p, "..") || strings.HasPrefix(p, "/") ||
+		strings.ContainsRune(p, '\\') || strings.HasPrefix(p, ".") {
+		return false
+	}
+	return imageExts[strings.ToLower(path.Ext(p))]
+}
+
+// handleV1Asset 从 EPUB 里取出正文插图（章节 blocks 里 src 字段指向的路径）。
+// 客户端用 Chord 反代带 token 取，不直接暴露书库。
+func handleV1Asset(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSuffix(v1BookParam(r, "/v1/books/"), "/asset")
+	b := findByStable(sid)
+	if b == nil {
+		apiErr(w, http.StatusNotFound, "book.not_found", "书籍不存在")
+		return
+	}
+	inner := r.URL.Query().Get("path")
+	if !validAssetPath(inner) {
+		apiErr(w, http.StatusBadRequest, "asset.invalid", "图片路径不合法")
+		return
+	}
+	data, ok := readEPUBFile(b.Path, inner)
+	if !ok || len(data) == 0 {
+		apiErr(w, http.StatusNotFound, "asset.not_found", "图片不存在")
+		return
+	}
+	w.Header().Set("Content-Type", coverContentType(inner))
+	// 同一本书的图片内容不会变（换书 = 换 stable_id），可以放心缓存一天
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func handleV1Progress(w http.ResponseWriter, r *http.Request) {

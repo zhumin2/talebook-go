@@ -380,6 +380,8 @@ func main() {
 			v1(handleV1Chapters)(w, r)
 		case strings.HasSuffix(path, "/content"):
 			v1(handleV1Content)(w, r)
+		case strings.HasSuffix(path, "/asset"):
+			v1(handleV1Asset)(w, r)
 		case strings.HasSuffix(path, "/progress"):
 			v1(authCfg.requireUser(handleV1Progress))(w, r)
 		case strings.HasSuffix(path, "/raw"):

@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"html"
 	"io"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -21,11 +22,21 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 func sortStrings(s []string) { sort.Strings(s) }
 
+// EpubBlock 是章节里的一小块内容：一段文字，或者一张插图。
+// 客户端按 blocks 顺序渲染；Text 仍保留纯文字版本，兼容只认 text 的老客户端。
+type EpubBlock struct {
+	Type string `json:"type"`           // "text" | "image"
+	Text string `json:"text,omitempty"` // type=text 时的段落文字
+	Src  string `json:"src,omitempty"`  // type=image 时图片在 EPUB 内的路径
+	Alt  string `json:"alt,omitempty"`
+}
+
 type EpubChapter struct {
-	Index int    `json:"index"`
-	Title string `json:"title"`
-	Text  string `json:"text"`
-	Href  string `json:"href"`
+	Index  int         `json:"index"`
+	Title  string      `json:"title"`
+	Text   string      `json:"text"`
+	Href   string      `json:"href"`
+	Blocks []EpubBlock `json:"blocks,omitempty"`
 }
 
 type opfWithSpine struct {
@@ -45,6 +56,11 @@ type opfWithSpine struct {
 }
 
 var (
+	imgTagRE = regexp.MustCompile(`(?is)<img\b[^>]*>`)
+	imgSrcRE = regexp.MustCompile(`(?is)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	imgAltRE = regexp.MustCompile(`(?is)\balt\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	// imgMark 是图片占位行前缀（\x00 在正常正文里不会出现，不会与书籍内容冲突）
+	imgMark    = "\x00IMG:"
 	tagRE      = regexp.MustCompile(`(?is)<[^>]+>`)
 	blockEndRE = regexp.MustCompile(`(?i)</(p|div|h[1-6]|li|br|section|article|blockquote)\s*>`)
 	brRE       = regexp.MustCompile(`(?i)<br\s*/?>`)
@@ -77,6 +93,111 @@ func htmlToText(src string) string {
 		s = strings.ToValidUTF8(s, "")
 	}
 	return strings.TrimSpace(s)
+}
+
+// 只有这些扩展名才当插图，避免把装饰性的 svg/字体也塞进正文。
+var imageExts = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true,
+}
+
+func attrOf(re *regexp.Regexp, tag string) string {
+	m := re.FindStringSubmatch(tag)
+	if len(m) == 0 {
+		return ""
+	}
+	for _, g := range m[1:] {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
+}
+
+// resolveImgSrc 把章节里的相对 src 解析成 EPUB 内的绝对路径（path.Clean 之后的形式），
+// 处理 %20 之类的转义、#fragment / ?query，以及以 / 开头的写法。
+func resolveImgSrc(chapterPath, src string) string {
+	s := strings.TrimSpace(src)
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if u, err := url.PathUnescape(s); err == nil {
+		s = u
+	}
+	// 以 / 开头的是相对 EPUB 根目录的写法，不能再拼章节目录
+	fromRoot := strings.HasPrefix(s, "/")
+	s = strings.TrimPrefix(s, "/")
+	if s == "" {
+		return ""
+	}
+	// 图片引用本来就常写成 ../Images/x.png，所以先按章节所在目录解析，
+	// 再检查解析结果没有跳出 ZIP 根目录（path.Clean 会把越界的前缀吃掉，
+	// 所以要先用相对路径里的 ".." 层数判断）。
+	dirSegs := len(strings.Split(path.Dir(chapterPath), "/"))
+	ups := 0
+	for _, seg := range strings.Split(path.Clean(s), "/") {
+		if seg != ".." {
+			break
+		}
+		ups++
+	}
+	if ups >= dirSegs {
+		return ""
+	}
+	clean := path.Clean(s)
+	if !fromRoot {
+		clean = path.Clean(path.Join(path.Dir(chapterPath), s))
+	}
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return ""
+	}
+	return clean
+}
+
+// htmlToBlocks 把一章的 XHTML 拆成「文字段 / 插图」块序列。
+// 做法：先把 <img> 换成独占一行的哨兵标记，再走原来的 htmlToText 清洗流程，
+// 最后按行把哨兵还原成 image 块——图片在正文里的相对位置不会丢。
+func htmlToBlocks(src, chapterPath string, files map[string]*zip.File) []EpubBlock {
+	src = scriptRE.ReplaceAllString(src, "")
+	var pending []EpubBlock
+	src = imgTagRE.ReplaceAllStringFunc(src, func(tag string) string {
+		inner := resolveImgSrc(chapterPath, attrOf(imgSrcRE, tag))
+		if inner == "" || files[inner] == nil || !imageExts[strings.ToLower(path.Ext(inner))] {
+			return "\n"
+		}
+		pending = append(pending, EpubBlock{
+			Type: "image", Src: inner, Alt: html.UnescapeString(attrOf(imgAltRE, tag)),
+		})
+		return "\n" + imgMark + itoa(len(pending)-1) + "\n"
+	})
+	text := htmlToText(src)
+
+	blocks := make([]EpubBlock, 0, len(pending)+8)
+	var buf []string
+	flush := func() {
+		if len(buf) == 0 {
+			return
+		}
+		blocks = append(blocks, EpubBlock{Type: "text", Text: strings.Join(buf, "\n")})
+		buf = buf[:0]
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, imgMark) {
+			idx, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, imgMark)))
+			if err == nil && idx >= 0 && idx < len(pending) {
+				flush()
+				blocks = append(blocks, pending[idx])
+			}
+			continue
+		}
+		if strings.TrimSpace(line) != "" {
+			buf = append(buf, line)
+		}
+	}
+	flush()
+	return blocks
 }
 
 func pickHeading(src string, fallback string) string {
@@ -223,12 +344,34 @@ func buildEPUBChapters(filePath string) ([]EpubChapter, error) {
 			continue
 		}
 		title := pickHeading(string(raw), "第 "+itoa(i+1)+" 节")
-		text := stripLeadingHeading(htmlToText(string(raw)), title)
-		if text == "" {
+		blocks := htmlToBlocks(string(raw), name, files)
+		// 开头重复的章节标题只可能出现在第一个文字块里
+		for bi := range blocks {
+			if blocks[bi].Type != "text" {
+				continue
+			}
+			blocks[bi].Text = stripLeadingHeading(blocks[bi].Text, title)
+			if strings.TrimSpace(blocks[bi].Text) == "" {
+				blocks = append(blocks[:bi], blocks[bi+1:]...)
+			}
+			break
+		}
+		var sb strings.Builder
+		for _, b := range blocks {
+			if b.Type != "text" {
+				continue
+			}
+			if sb.Len() > 0 {
+				sb.WriteString("\n")
+			}
+			sb.WriteString(b.Text)
+		}
+		text := sb.String()
+		if text == "" && len(blocks) == 0 {
 			continue
 		}
 		out = append(out, EpubChapter{
-			Index: len(out), Title: title, Text: text, Href: name,
+			Index: len(out), Title: title, Text: text, Href: name, Blocks: blocks,
 		})
 	}
 	return out, nil
