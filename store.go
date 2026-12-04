@@ -91,8 +91,9 @@ func (s *Store) Scan() error {
 	}
 	sort.Strings(paths)
 
-	s.Books = nil
-	s.byID = map[int]*Book{}
+	// 先构建新表，扫完再整体替换：中途有请求读到的是旧表，不会看到半截数据
+	books := make([]*Book, 0, len(paths))
+	byID := make(map[int]*Book, len(paths))
 	for i, p := range paths {
 		id := i + 1
 		st, err := os.Stat(p)
@@ -163,9 +164,11 @@ func (s *Store) Scan() error {
 				}
 			}
 		}
-		s.Books = append(s.Books, b)
-		s.byID[id] = b
+		books = append(books, b)
+		byID[id] = b
 	}
+	s.Books = books
+	s.byID = byID
 	return nil
 }
 

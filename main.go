@@ -371,6 +371,9 @@ func main() {
 
 	v1 := func(h http.HandlerFunc) http.HandlerFunc { return authCfg.cors(h) }
 	mux.HandleFunc("/v1/books", v1(handleV1Books))
+	// 书库管理（集合级操作，必须注册在 "/v1/books/" 子树之前）
+	mux.HandleFunc("/v1/books/import", v1(authCfg.requireUser(handleV1Import)))
+	mux.HandleFunc("/v1/books/rescan", v1(authCfg.requireUser(handleV1Rescan)))
 	mux.HandleFunc("/v1/books/", func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		switch {
@@ -382,6 +385,9 @@ func main() {
 			v1(handleV1Content)(w, r)
 		case strings.HasSuffix(path, "/asset"):
 			v1(handleV1Asset)(w, r)
+		case strings.HasSuffix(path, "/delete"):
+			v1(authCfg.requireUser(handleV1Delete))(w, r)
+
 		case strings.HasSuffix(path, "/progress"):
 			v1(authCfg.requireUser(handleV1Progress))(w, r)
 		case strings.HasSuffix(path, "/raw"):

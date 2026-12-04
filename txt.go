@@ -49,9 +49,19 @@ func decodeTXT(raw []byte) (string, string) {
 }
 
 func parseTXT(filePath string) (*TxtInfo, error) {
-	data, err := io.ReadAll(mustOpen(filePath))
+	// 必须显式关闭：Windows 上没关的句柄会让文件删不掉（书库删除会报「另一个进程占用」），
+	// 每次扫描还会再泄漏一个。
+	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
+	}
+	data, readErr := io.ReadAll(f)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	text, enc := decodeTXT(data)
 	info := &TxtInfo{Encoding: enc, Name: "正文", Text: text}
@@ -87,14 +97,6 @@ func parseTXT(filePath string) (*TxtInfo, error) {
 		info.Title = strings.TrimSpace(marks[0].Title)
 	}
 	return info, nil
-}
-
-func mustOpen(p string) *os.File {
-	f, err := os.Open(p)
-	if err != nil {
-		panic(err)
-	}
-	return f
 }
 
 func txtContent(info *TxtInfo, start, end int) string {
