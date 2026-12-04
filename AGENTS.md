@@ -2,6 +2,9 @@
 
 > 本文件面向接手本项目的 AI agent / 开发者。记录项目是什么、怎么跑、历史决策、当前边界与后续任务。
 > 完整 API 契约见 `README.md`；历史补丁见 `patches/`；客户端集成示例见 `flutter_integration/`。
+>
+> **最后更新：2026-12-04**。最近一次改动（`de2557b`、`1398fb4`）为 Chord（`zhumin2/discord-like`，
+> 自研 Flutter 社区）补了**章节插图**与**书库管理**，已随 Chord v1.4.2 发布；服务器部署方式见第 2 节。
 
 ## 1. 项目是什么
 
@@ -35,6 +38,19 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64  go build -trimpath -ldflags="-s -w" -o ta
 sudo bash deploy/deploy.sh /path/to/books
 ```
 
+**与 Chord 集成时的启动方式**（推荐，书籍能力只走 `/v1`）：
+
+```bash
+# 监听仅本机 8082（默认 8081 会和 Chord 后端撞端口，而且 /v1 不做用户鉴权）
+TALEBOOK_JWT_SECRET=<与 Chord 的 BOOKS_JWT_SECRET 相同>   ./talebook-go --books=/opt/talebook/books --addr=127.0.0.1:8082
+```
+
+Chord 侧在 `/opt/chord/server/.env` 配 `BOOKS_BASE=http://127.0.0.1:8082`、
+`BOOKS_JWT_SECRET`（与上面相同）、`BOOKS_OWNER`（服主用户名），重启 `chord-server` 后
+左侧栏出现「阅读」。**替换二进制时不要重跑 `deploy.sh`**：它会把 `LISTEN_ADDR` 改回
+`0.0.0.0:8081`；正确做法是 `systemctl stop talebook-go` → 覆盖 `/opt/talebook/talebook-go`
+→ `systemctl start talebook-go`。
+
 环境变量（详见 README.md）：
 
 - `TALEBOOK_JWT_SECRET`：与社区共享的 HS256 密钥
@@ -52,7 +68,7 @@ sudo bash deploy/deploy.sh /path/to/books
 | `main.go` | 路由注册、启动、封面写出、用户信息、NDJSON/JSON 分流入口 |
 | `store.go` | 扫描书库目录建内存索引，书籍元数据模型 |
 | `epub.go` | OPF 解析、元数据、封面提取（用 `io.ReadAll` 完整读 ZIP 条目） |
-| `epub_chapters.go` | 按 OPF spine 顺序抽取 XHTML 正文为纯文本（供 `/v1` 与 Flutter） |
+| `epub_chapters.go` | 按 OPF spine 顺序抽取 XHTML：`htmlToBlocks` 输出「文字段 / 插图」块序列（图片按章节路径解析），同时保留纯文本 `Text` 兼容老客户端 |
 | `txt.go` | TXT 编码检测（UTF-8/BOM/GB18030/GBK）与章节切分 |
 | `txt_reader.go` | Moke TXT 原生阅读页用的章节列表 + 按章取正文接口 |
 | `identity.go` | JWT 校验、API Key、CORS、稳定 ID 生成 |
@@ -62,6 +78,8 @@ sudo bash deploy/deploy.sh /path/to/books
 | `compat_api.go` | Talebook `/api` 契约：登录、验证码探测、书架、阅读状态、文件直链、格式分流 |
 | `moke_progress.go` | `moke.readest.progress.v1` 完整 payload 持久化 |
 | `cover.go` | 纯 Go PNG 占位封面（当 EPUB 无封面或封面是 SVG 时） |
+| `library_admin.go` | 书库管理：`/v1/books/import`（multipart 上传）、`/v1/books/{sid}/delete`、`/v1/books/rescan`；文件名清洗、同名另存、EPUB zip 头校验 |
+| `epub_blocks_test.go` / `library_admin_test.go` | 块顺序与图片路径解析、资产路径白名单、导入校验/同名另存/删除、文件名清洗 |
 
 ## 4. 历史决策与原因（按时间线）
 
@@ -75,10 +93,31 @@ sudo bash deploy/deploy.sh /path/to/books
 8. **Moke 原生 TXT 阅读页**（2026-12-02）：Moke 内嵌 Readest 硬编码只认 EPUB。给 Moke 新增 `/txt-read` 页面，Go 后端补 `/txt/chapters` 与 `/txt/content`；补丁在 `patches/moke-txt-reader.patch` + `patches/moke-txt-read-page.tsx`。
 9. **封面破损最终定位**（2026-12-02）：用户真实书库的 28 本 EPUB 内部**根本没有封面图片**，后端返回 SVG 占位图，WebView2 对 SVG Blob URL 渲染不稳 → 破图。改为纯 Go 生成 PNG 占位封面（`cover.go`）。曾有另一次修复是 `readEPUBFile` 单次 `Read` 截断图片，已改 `io.ReadAll`，两者都已落地。
 10. **监听地址与 Linux 部署**（2026-12-02/03）：默认 `-addr :8081` 在 Go 里等价 `0.0.0.0:8081`。交叉编译 amd64/arm64 纯静态 ELF；写了幂等一键部署脚本（`deploy/deploy.sh`）。
+11. **章节正文被截断**（2026-12-03，`cabf75c`）：`epub_chapters.go` 对 zip 条目只 `Read` 了一次，
+    `UncompressedSize64` 大于 32KB 时只拿回第一段，实测某书 63 章里 **14 章**正文卡在约 1 万字、
+    实际有 6 万字。改成 `io.ReadAll`（封面曾踩过同一个坑）。同一次提交还做了：
+    去掉正文开头与章节名重复的标题（63 章里 35 章有重复 → 0）；章节数缓存（按路径+mtime+size，
+    `/v1/books` 列表 30~76ms → 1~2ms）。
+12. **章节插图丢失**（2026-12-04，`de2557b`）：原来 `htmlToText` 把 `<img>` 直接剥掉，客户端拿到的
+    正文里没有任何图片信息。现在 `htmlToBlocks` 先把 `<img>` 换成独占一行的哨兵标记（0x00 前缀 + 图片序号），
+    走完原清洗流程后按行还原成 `blocks`（`text` / `image`，image 带 EPUB 内 `src` 与 `alt`），
+    `text` 字段继续返回纯文字兼容老客户端；新增 `GET /v1/books/{sid}/asset?path=` 从 ZIP 里按
+    精确路径取图（只放行图片扩展名、拒绝 `..` 与绝对路径）。图片 `src` 按章节所在目录解析
+    （允许 `../`，但不能跳出 ZIP 根）。
+13. **书库管理**（2026-12-04，`1398fb4`）：新增 `POST /v1/books/import`（multipart，只收
+    `.epub`/`.txt`，EPUB 校验 zip 头，单本 ≤200MB，同名自动改名 `name-1.epub`）、
+    `DELETE /v1/books/{sid}/delete`、`POST /v1/books/rescan`。三者都落到文件系统再 `store.Scan()`；
+    `Scan` 改为**先建新表再整体替换**，扫描期间读到的仍是旧表。
+    同时修掉 `parseTXT` 从不关闭文件句柄的问题（Windows 上导致 TXT 书删不掉、每次扫描泄漏句柄）。
+14. **Chord v1.4.2 发布**（2026-12-04）：上面的改动随 Chord v1.4.2 发布；服务器替换用的静态
+    二进制由本机交叉编译（`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`，约 8.3MB）。
 
 ## 5. 当前边界（不要假装已解决）
 
 - 只支持 EPUB/TXT；MOBI/AZW3 未实现；安卓端请求 `/get/extract/{id}/` 时返回兜底空响应。
+- 章节插图只取 `<img src>`（SVG 包 `<image xlink:href>` 的封面页不处理）；`<img>` 指向的文件必须
+  真实存在于 ZIP 里、扩展名在白名单内，否则该图被跳过（正文照常）。
+- 书库管理只能上传/删除/重扫，**不能编辑书名/作者**；删除是物理删除文件，没有回收站。
 - 未做 Android 真机 / Tauri GUI 真机验证；所有客户端验证都是 HTTP 级契约回归 + 构建级验证。
 - Flutter 侧 `flutter_integration/` 本机无 SDK，代码按契约编写，未编译验证。
 - 漫画（CBZ/CBR）、网络书库、标注、注册、`/api/reading/stats` 等明确返回 404 `api.not_found`，避免能力探测误判。
@@ -105,6 +144,12 @@ curl -s "$B/api/book/2/progress"                            # Moke 进度可读�
 curl -s "$B/api/book/1/txt/chapters"                        # TXT 章节
 curl -s "$B/api/book/1/txt/content?chapter=0"               # TXT 正文
 curl -s "$B/v1/books?page=1&size=10"                        # 社区列表（items）
+curl -s "$B/v1/books/<sid>/content?chapter=0"               # blocks（text/image）
+curl -s "$B/v1/books/<sid>/asset?path=EPUB/images/a.jpg" -o /tmp/a.jpg   # 章节插图（图片 MIME）
+# 书库管理（需要 JWT：与 Chord 集成的 /v1 不做鉴权，直接调即可；不要在生产用游客模式）
+curl -s -X POST "$B/v1/books/import" -F "file=@./book.epub"  # 导入
+curl -s -X POST "$B/v1/books/rescan"                        # 重新扫描
+curl -s -X DELETE "$B/v1/books/<sid>/delete"                 # 删除
 curl -s "$B/get/cover/1.jpg" -o /tmp/c.jpg                  # PNG magic 89 50 4e 47
 ```
 
@@ -125,9 +170,18 @@ curl -s "$B/get/cover/1.jpg" -o /tmp/c.jpg                  # PNG magic 89 50 4e
 2. 若用户要真机验证：需要 Android SDK / Tauri GUI 环境；当前只是契约级验证。
 3. 若用户要生产化：补 HTTPS、限流、API Key 轮换、access password 强制校验；当前游客模式是为了方便测试。
 4. 若 Moke 升级：重新拉源码对照 `online-reading.ts` 与契约文档，重点复查 HEAD/Range/ETag 流程。
+5. **本项目当前的主要消费方是 Chord**（`zhumin2/discord-like`，Flutter + Go 社区）：它经 `/api/books/*`
+   反代本服务的 `/v1/*`，只对服主开放，读不到正文会直接反映在 Chord 的阅读页上。改 `/v1` 的
+   `content`/`blocks`/`asset` 形状前先看 `<Chord>/client/lib/books/book_models.dart` 与
+   `reader_screen._buildItems`；Chord 端到端回归是 `<Chord>/scripts/guitest/books_e2e.mjs`。
+6. 书库管理的三个接口目前信任调用方（`/v1` 本身不做用户鉴权），只能部署在 127.0.0.1 由
+   Chord 反代；**不要直接暴露到公网**。
 
 ## 9. 项目来源
 
 - 原始 Talebook：`https://github.com/talebook/talebook`（官方仓库，本仓库不 fork 它）
 - 参考客户端：`https://github.com/yangjian1412/talebook-android`、`https://github.com/talebook/moke`
 - 本仓库由 zhumin2 维护，是二次开发成果的独立交付仓库。
+- 与 Chord 的集成是「Chord 后端反代 `/v1`」：talebook-go 监听 `127.0.0.1:8082`（默认 8081 会与
+  Chord 端口冲突），两边只共享一个 JWT secret（`TALEBOOK_JWT_SECRET` = Chord 的
+  `BOOKS_JWT_SECRET`），密钥不下发客户端。Chord 侧的交接文档是 `<Chord>/AGENTS.md` 的阶段 18–21。
